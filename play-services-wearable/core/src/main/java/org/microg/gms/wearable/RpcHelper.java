@@ -23,7 +23,7 @@ import java.util.HashMap;
 import java.util.Map;
 
 public class RpcHelper {
-    private final Map<String, RpcConnectionState> rpcStateMap = new HashMap<String, RpcConnectionState>();
+    private final Map<String, RpcConnectionState> rpcStateMap = new java.util.concurrent.ConcurrentHashMap<>();
     private final SharedPreferences preferences;
     private final Context context;
 
