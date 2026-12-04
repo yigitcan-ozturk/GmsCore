@@ -85,6 +85,37 @@ public class WearableImpl {
     private final Map<String, List<ListenerInfo>> listeners = new HashMap<String, List<ListenerInfo>>();
     private final Set<Node> connectedNodes = new HashSet<Node>();
     private final Map<String, WearableConnection> activeConnections = new HashMap<String, WearableConnection>();
+    private final Object connectionLock = new Object();
+    private boolean isConnectionClosed(WearableConnection conn) {
+        if (conn == null) return true;
+        try {
+            java.lang.reflect.Field fClosed = conn.getClass().getField("closed");
+            fClosed.setAccessible(true);
+            if (Boolean.TRUE.equals(fClosed.get(conn))) {
+                return true;
+            }
+        } catch (ReflectiveOperationException ignored) {
+        }
+        try {
+            java.lang.reflect.Field fDeclaredClosed = conn.getClass().getDeclaredField("closed");
+            fDeclaredClosed.setAccessible(true);
+            if (Boolean.TRUE.equals(fDeclaredClosed.get(conn))) {
+                return true;
+            }
+        } catch (ReflectiveOperationException ignored) {
+        }
+        try {
+            java.lang.reflect.Method mIsClosed = conn.getClass().getMethod("isClosed");
+            if (Boolean.TRUE.equals(mIsClosed.invoke(conn))) {
+                return true;
+            }
+        } catch (ReflectiveOperationException ignored) {
+        }
+        return false;
+    }
+    private List<String> copyListenerPackagesLocked() {
+        return new ArrayList<String>(listeners.keySet());
+    }
     private RpcHelper rpcHelper;
     private SocketConnectionThread sct;
     private ConnectionConfiguration[] configurations;
@@ -218,14 +249,24 @@ public class WearableImpl {
     }
 
     private void addConnectedNode(Node node) {
-        connectedNodes.add(node);
+        if (node == null) return;
+        synchronized (connectionLock) {
+            connectedNodes.add(node);
+        }
         onConnectedNodes(getConnectedNodesParcelableList());
     }
 
     private void removeConnectedNode(String nodeId) {
-        for (Node connectedNode : new ArrayList<Node>(connectedNodes)) {
-            if (connectedNode.getId().equals(nodeId))
-                connectedNodes.remove(connectedNode);
+        if (nodeId == null) return;
+        List<Node> snapshot;
+        synchronized (connectionLock) {
+            snapshot = new ArrayList<Node>(connectedNodes);
+            for (Node connectedNode : snapshot) {
+                if (connectedNode == null) continue;
+                if (nodeId.equals(connectedNode.getId())) {
+                    connectedNodes.remove(connectedNode);
+                }
+            }
         }
         onConnectedNodes(getConnectedNodesParcelableList());
     }
@@ -249,7 +290,11 @@ public class WearableImpl {
 
 
     void syncRecordToAll(DataItemRecord record) {
-        for (String nodeId : new ArrayList<String>(activeConnections.keySet())) {
+        List<String> activeNodeIds;
+        synchronized (connectionLock) {
+            activeNodeIds = copyActiveNodeIdsLocked();
+        }
+        for (String nodeId : activeNodeIds) {
             syncRecordToPeer(nodeId, record);
         }
     }
@@ -338,6 +383,9 @@ public class WearableImpl {
     }
 
     public void onConnectReceived(WearableConnection connection, String nodeId, Connect connect) {
+        if (connection == null || connect == null || connect.id == null) {
+            return;
+        }
         for (ConnectionConfiguration config : getConfigurations()) {
             if (config.nodeId.equals(nodeId)) {
                 if (config.nodeId != nodeId) {
@@ -349,45 +397,101 @@ public class WearableImpl {
             }
         }
         Log.d(TAG, "Adding connection to list of open connections: " + connection + " with connect " + connect);
-        activeConnections.put(connect.id, connection);
+        WearableConnection previous;
+        synchronized (connectionLock) {
+            if (isConnectionClosed(connection)) {
+                return;
+            }
+            WearableConnection existing = activeConnections.get(connect.id);
+            if (existing != null && existing != connection && !isConnectionClosed(existing)) {
+                return;
+            }
+            previous = existing;
+            activeConnections.put(connect.id, connection);
+            if (previous == connection) {
+                previous = null;
+            }
+        }
+        if (previous != null) {
+            try {
+                previous.close();
+            } catch (IOException e) {
+                Log.w(TAG, "Failed to close previous connection for " + connect.id, e);
+            }
+        }
         onPeerConnected(new NodeParcelable(connect.id, connect.name));
-        // Fetch missing assets
         Cursor cursor = nodeDatabase.listMissingAssets();
         if (cursor != null) {
-            while (cursor.moveToNext()) {
-                try {
-                    Log.d(TAG, "Fetch for " + cursor.getString(12));
-                    connection.writeMessage(new RootMessage.Builder()
-                            .fetchAsset(new FetchAsset.Builder()
-                                    .assetName(cursor.getString(12))
-                                    .packageName(cursor.getString(1))
-                                    .signatureDigest(cursor.getString(2))
-                                    .permission(false)
-                                    .build()).build());
-                } catch (IOException e) {
-                    Log.w(TAG, e);
-                    closeConnection(connect.id);
+            try {
+                while (cursor.moveToNext()) {
+                    try {
+                        Log.d(TAG, "Fetch for " + cursor.getString(12));
+                        synchronized (connectionLock) {
+                            if (activeConnections.get(connect.id) != connection || isConnectionClosed(connection)) {
+                                break;
+                            }
+                        }
+                        connection.writeMessage(new RootMessage.Builder()
+                                .fetchAsset(new FetchAsset.Builder()
+                                        .assetName(cursor.getString(12))
+                                        .packageName(cursor.getString(1))
+                                        .signatureDigest(cursor.getString(2))
+                                        .permission(false)
+                                        .build()).build());
+                    } catch (IOException e) {
+                        Log.w(TAG, e);
+                        boolean removed;
+                        synchronized (connectionLock) {
+                            removed = activeConnections.remove(connect.id, connection);
+                        }
+                        if (removed) {
+                            try {
+                                connection.close();
+                            } catch (Exception ignored) {
+                            }
+                        }
+                        break;
+                    }
                 }
+            } finally {
+                cursor.close();
             }
-            cursor.close();
         }
     }
 
     public void onDisconnectReceived(WearableConnection connection, Connect connect) {
+        if (connection == null || connect == null || connect.id == null) {
+            return;
+        }
         for (ConnectionConfiguration config : getConfigurations()) {
             if (config.nodeId.equals(connect.id)) {
                 config.connected = false;
             }
         }
         Log.d(TAG, "Removing connection from list of open connections: " + connection);
-        activeConnections.remove(connect.id);
-        onPeerDisconnected(new NodeParcelable(connect.id, connect.name));
+        boolean removedCurrent;
+        synchronized (connectionLock) {
+            WearableConnection current = activeConnections.get(connect.id);
+            removedCurrent = (current == connection) && activeConnections.remove(connect.id, connection);
+        }
+        if (removedCurrent) {
+            try {
+                connection.close();
+            } catch (Exception ignored) {
+            }
+            onPeerDisconnected(new NodeParcelable(connect.id, connect.name));
+        } else {
+            Log.d(TAG, "Ignoring stale disconnect for " + connect.id + "; newer or different connection is active");
+        }
     }
 
     public List<NodeParcelable> getConnectedNodesParcelableList() {
         List<NodeParcelable> nodes = new ArrayList<NodeParcelable>();
-        for (Node connectedNode : connectedNodes) {
-            nodes.add(new NodeParcelable(connectedNode));
+        synchronized (connectionLock) {
+            for (Node connectedNode : connectedNodes) {
+                if (connectedNode == null) continue;
+                nodes.add(new NodeParcelable(connectedNode));
+            }
         }
         return nodes;
     }
@@ -397,11 +501,55 @@ public class WearableImpl {
     }
 
     private void invokeListeners(@Nullable Intent intent, ListenerInvoker invoker) {
-        for (String packageName : new ArrayList<>(listeners.keySet())) {
-            List<ListenerInfo> listeners = this.listeners.get(packageName);
-            if (listeners == null) continue;
-            for (int i = 0; i < listeners.size(); i++) {
+        List<String> packages;
+        synchronized (connectionLock) {
+            packages = copyListenerPackagesLocked();
+        }
+        for (String packageName : packages) {
+            List<ListenerInfo> snapshot;
+            synchronized (connectionLock) {
+                List<ListenerInfo> currentList = this.listeners.get(packageName);
+                if (currentList == null || currentList.isEmpty()) {
+                    if (currentList != null && currentList.isEmpty()) {
+                        this.listeners.remove(packageName);
+                    }
+                    continue;
+                }
+                snapshot = new ArrayList<ListenerInfo>(currentList);
+            }
+            for (int i = 0; i < snapshot.size(); i++) {
+                ListenerInfo info = snapshot.get(i);
+                if (info == null) continue;
                 boolean filterMatched = false;
+                if (intent != null && info.filters != null) {
+                    for (IntentFilter filter : info.filters) {
+                        filterMatched |= filter.match(context.getContentResolver(), intent, false, TAG) > 0;
+                    }
+                }
+                if (filterMatched || info.filters == null || info.filters.length == 0) {
+                    try {
+                        invoker.invoke(info.listener);
+                    } catch (RemoteException e) {
+                        Log.w(TAG, "Registered listener at package " + packageName + " failed, removing.");
+                        synchronized (connectionLock) {
+                            List<ListenerInfo> currentList = this.listeners.get(packageName);
+                            if (currentList != null) {
+                                currentList.remove(info);
+                                if (currentList.isEmpty()) {
+                                    this.listeners.remove(packageName);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            synchronized (connectionLock) {
+                List<ListenerInfo> currentList = this.listeners.get(packageName);
+                if (currentList != null && currentList.isEmpty()) {
+                    this.listeners.remove(packageName);
+                }
+            }
+        }
                 if (intent != null) {
                     for (IntentFilter filter : listeners.get(i).filters) {
                         filterMatched |= filter.match(context.getContentResolver(), intent, false, TAG) > 0;
@@ -487,24 +635,33 @@ public class WearableImpl {
         return dataHolder;
     }
 
-    public synchronized void addListener(String packageName, IWearableListener listener, IntentFilter[] filters) {
-        if (!listeners.containsKey(packageName)) {
-            listeners.put(packageName, new ArrayList<ListenerInfo>());
+    public void addListener(String packageName, IWearableListener listener, IntentFilter[] filters) {
+        if (packageName == null || listener == null) return;
+        synchronized (connectionLock) {
+            List<ListenerInfo> list = listeners.get(packageName);
+            if (list == null) {
+                list = new ArrayList<ListenerInfo>();
+                listeners.put(packageName, list);
+            }
+            list.add(new ListenerInfo(listener, filters));
         }
-        listeners.get(packageName).add(new ListenerInfo(listener, filters));
     }
 
     public void removeListener(IWearableListener listener) {
-        for (List<ListenerInfo> list : listeners.values()) {
-            for (int i = 0; i < list.size(); i++) {
-                if (list.get(i).listener.equals(listener)) {
-                    list.remove(i);
-                    i--;
+        if (listener == null) return;
+        synchronized (connectionLock) {
+            for (List<ListenerInfo> list : listeners.values()) {
+                if (list == null) continue;
+                for (int i = 0; i < list.size(); i++) {
+                    ListenerInfo info = list.get(i);
+                    if (info != null && listener.equals(info.listener)) {
+                        list.remove(i);
+                        i--;
+                    }
                 }
             }
         }
     }
-
     public void enableConnection(String name) {
         configDatabase.setEnabledState(name, true);
         configurationsUpdated = true;
@@ -517,8 +674,14 @@ public class WearableImpl {
     public void disableConnection(String name) {
         configDatabase.setEnabledState(name, false);
         configurationsUpdated = true;
-        if (name.equals("server") && sct != null) {
-            activeConnections.remove(sct.getWearableConnection());
+        closeConnection(name);
+        if ("server".equals(name) && sct != null) {
+            WearableConnection serverConn = sct.getWearableConnection();
+            if (serverConn != null) {
+        synchronized (connectionLock) {
+                activeConnections.values().removeIf(c -> c == serverConn);
+        }
+            }
             sct.close();
             sct.interrupt();
             sct = null;
@@ -575,52 +738,80 @@ public class WearableImpl {
     }
 
     private void closeConnection(String nodeId) {
-        WearableConnection connection = activeConnections.get(nodeId);
-        try {
-            connection.close();
-        } catch (IOException e1) {
-            Log.w(TAG, e1);
+        if (nodeId == null) return;
+        WearableConnection connection;
+        boolean removed = false;
+        synchronized (connectionLock) {
+            connection = activeConnections.get(nodeId);
+            if (connection != null) {
+                removed = activeConnections.remove(nodeId, connection);
+            } else {
+                activeConnections.remove(nodeId);
+            }
         }
-        if (connection == sct.getWearableConnection()) {
-            sct.close();
-            sct = null;
+        if (connection != null && removed) {
+            try {
+                connection.close();
+            } catch (IOException e1) {
+                Log.w(TAG, e1);
+            }
+            if (sct != null && connection == sct.getWearableConnection()) {
+                sct.close();
+                sct = null;
+            }
         }
-        activeConnections.remove(nodeId);
         for (ConnectionConfiguration config : getConfigurations()) {
             if (nodeId.equals(config.nodeId) || nodeId.equals(config.peerNodeId)) {
                 config.connected = false;
             }
         }
-        onPeerDisconnected(new NodeParcelable(nodeId, "Wear device"));
-        Log.d(TAG, "Closed connection to " + nodeId + " on error");
+        if (connection != null && removed) {
+            onPeerDisconnected(new NodeParcelable(nodeId, "Wear device"));
+            Log.d(TAG, "Closed connection to " + nodeId + " on error");
+        }
     }
 
     public int sendMessage(String packageName, String targetNodeId, String path, byte[] data) {
-        if (activeConnections.containsKey(targetNodeId)) {
-            WearableConnection connection = activeConnections.get(targetNodeId);
+        if (targetNodeId == null) {
+            return -1;
+        }
+        WearableConnection connection;
+        synchronized (connectionLock) {
+            connection = activeConnections.get(targetNodeId);
+        }
+        if (connection != null) {
             RpcHelper.RpcConnectionState state = rpcHelper.useConnectionState(packageName, targetNodeId, path);
-            try {
-                connection.writeMessage(new RootMessage.Builder().rpcRequest(new Request.Builder()
-                        .targetNodeId(targetNodeId)
-                        .path(path)
-                        .rawData(ByteString.of(data))
-                        .packageName(packageName)
-                        .signatureDigest(PackageUtils.firstSignatureDigest(context, packageName))
-                        .sourceNodeId(getLocalNodeId())
-                        .generation(state.generation)
-                        .requestId(state.lastRequestId)
-                        .build()).build());
-            } catch (IOException e) {
-                Log.w(TAG, "Error while writing, closing link", e);
-                closeConnection(targetNodeId);
-                return -1;
+            RootMessage message = new RootMessage.Builder().rpcRequest(new Request.Builder()
+                    .targetNodeId(targetNodeId)
+                    .path(path)
+                    .rawData(ByteString.of(data))
+                    .packageName(packageName)
+                    .signatureDigest(PackageUtils.firstSignatureDigest(context, packageName))
+                    .sourceNodeId(getLocalNodeId())
+                    .generation(state.generation)
+                    .requestId(state.lastRequestId)
+                    .build()).build();
+            synchronized (connectionLock) {
+                if (activeConnections.get(targetNodeId) != connection || isConnectionClosed(connection)) {
+                    return -1;
+                }
+                try {
+                    connection.writeMessage(message);
+                } catch (IOException e) {
+                    Log.w(TAG, "Error while writing, closing link", e);
+                    activeConnections.remove(targetNodeId, connection);
+                    try {
+                        connection.close();
+                    } catch (Exception ignored) {
+                    }
+                    return -1;
+                }
             }
             return (state.generation + 527) * 31 + state.lastRequestId;
         }
         Log.d(TAG, targetNodeId + " seems not reachable");
         return -1;
     }
-
     public void stop() {
         try {
             this.networkHandlerLock.await();
